@@ -168,13 +168,13 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Tuning {
-            sck: true,
+            sck: false,
             retina: true,
             compare: false,
             zero_copy: true,
             nv12: true,
             event_wait: true,
-            smart_repeat: true,
+            smart_repeat: false,
             coalesce_mouse: true,
             key_spacing: true,
             lan_fps: true,
@@ -294,7 +294,9 @@ mod tests {
         assert!(!tuning.zero_copy);
         assert!(!tuning.nv12);
         assert!(!tuning.event_wait);
-        assert!(tuning.smart_repeat);
+        assert!(!tuning.smart_repeat);
+        assert!(Tuning::parse("capture = sck").sck);
+        assert!(Tuning::parse("smart_repeat = on").smart_repeat);
         assert_eq!(tuning.perf_interval_ms, 1000);
         assert_eq!(tuning.vt_wait, VtWait::Off);
         assert_eq!(Tuning::parse("vt_wait = on").vt_wait, VtWait::On);
