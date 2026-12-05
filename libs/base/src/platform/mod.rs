@@ -67,6 +67,14 @@ extern "C" fn breakdown_signal_handler(sig: i32) {
             callback()
         }
     }
+    // Re-raise with the default action on macOS: the system crash reporter then writes a
+    // fully symbolicated report, and the non-zero exit lets launchd (KeepAlive with
+    // SuccessfulExit=false) restart the --server agent instead of leaving it dead.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
     exit(0);
 }
 
