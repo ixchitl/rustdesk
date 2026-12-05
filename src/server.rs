@@ -775,6 +775,21 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             }
             Err(err) => {
                 log::info!("server not started: {err:?}, no_server: {no_server}");
+                // The --server agent can be gone with a clean exit (e.g. "Quit & Reopen" after a
+                // permission change), which launchd does not restart. Bring it back instead of
+                // hosting the server inside the GUI, where a GUI crash also drops every session.
+                #[cfg(target_os = "macos")]
+                if !no_server && crate::platform::macos::kickstart_server_agent() {
+                    for _ in 0..20 {
+                        hbb_common::sleep(0.25).await;
+                        if crate::ipc::connect(1000, "").await.is_ok() {
+                            log::info!("--server agent is running again");
+                            std::thread::spawn(|| start_server(false, false));
+                            return;
+                        }
+                    }
+                    log::warn!("--server agent did not come up, hosting the server in this process");
+                }
                 if no_server {
                     hbb_common::sleep(1.0).await;
                     std::thread::spawn(|| start_server(false, true));

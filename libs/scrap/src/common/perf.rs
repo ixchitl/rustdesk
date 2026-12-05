@@ -125,6 +125,28 @@ pub fn take(stage: Stage) -> StageStat {
     }
 }
 
+/// How long the VideoToolbox encoder waits for the packet of the frame just submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtWait {
+    /// Fully pipelined: the packet is collected on a later encode call.
+    Off,
+    /// Always wait. Serializes encoding and caps 4K HEVC at about 47 fps.
+    On,
+    /// Wait only for frames that follow an idle gap (typing, small edits), so a lone
+    /// change is sent as soon as it is encoded, while busy screens stay pipelined.
+    Auto,
+}
+
+impl VtWait {
+    fn env_value(self) -> &'static str {
+        match self {
+            VtWait::Off => "0",
+            VtWait::On => "1",
+            VtWait::Auto => "auto",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tuning {
     pub sck: bool,
@@ -138,8 +160,7 @@ pub struct Tuning {
     pub key_spacing: bool,
     pub lan_fps: bool,
     /// Wait for the VideoToolbox packet of the current frame (hwcodec `HWCODEC_VT_WAIT`).
-    /// Off by default: it serializes encoding and caps 4K HEVC at about 47 fps.
-    pub vt_wait: bool,
+    pub vt_wait: VtWait,
     pub perf_log: bool,
     pub perf_interval_ms: u64,
 }
@@ -157,7 +178,7 @@ impl Default for Tuning {
             coalesce_mouse: true,
             key_spacing: true,
             lan_fps: true,
-            vt_wait: false,
+            vt_wait: VtWait::Auto,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -186,7 +207,15 @@ impl Tuning {
                 "coalesce_mouse" => tuning.coalesce_mouse = flag,
                 "key_spacing" => tuning.key_spacing = flag,
                 "lan_fps" => tuning.lan_fps = flag,
-                "vt_wait" => tuning.vt_wait = flag,
+                "vt_wait" => {
+                    tuning.vt_wait = if value == "auto" {
+                        VtWait::Auto
+                    } else if flag {
+                        VtWait::On
+                    } else {
+                        VtWait::Off
+                    }
+                }
                 "perf_log" => tuning.perf_log = flag,
                 "perf_interval_ms" => {
                     if let Ok(ms) = value.parse::<u64>() {
@@ -245,14 +274,14 @@ pub fn tuning() -> Tuning {
             Err(_) => Tuning::default(),
         };
         hbb_common::log::info!("[perf-tuning] {:?} from {:?}", cache.tuning, path);
-        std::env::set_var("HWCODEC_VT_WAIT", if cache.tuning.vt_wait { "1" } else { "0" });
+        std::env::set_var("HWCODEC_VT_WAIT", cache.tuning.vt_wait.env_value());
     }
     cache.tuning.clone()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Tuning;
+    use super::{Tuning, VtWait};
 
     #[test]
     fn parse_tuning() {
@@ -267,6 +296,10 @@ mod tests {
         assert!(!tuning.event_wait);
         assert!(tuning.smart_repeat);
         assert_eq!(tuning.perf_interval_ms, 1000);
+        assert_eq!(tuning.vt_wait, VtWait::Auto);
+        assert_eq!(Tuning::parse("vt_wait = on").vt_wait, VtWait::On);
+        assert_eq!(Tuning::parse("vt_wait=off").vt_wait, VtWait::Off);
+        assert_eq!(Tuning::parse("vt_wait=auto").vt_wait, VtWait::Auto);
         assert_eq!(Tuning::parse(""), Tuning::default());
     }
 }

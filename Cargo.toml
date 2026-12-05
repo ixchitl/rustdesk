@@ -292,7 +292,8 @@ osx_info_plist_exts = ["res/osx_camera_info.plist"]
 lto = true
 codegen-units = 1
 panic = 'abort'
-strip = true
+# Keep the symbol table so macOS crash reports and the crash handler name the frames.
+strip = "debuginfo"
 #opt-level = 'z' # only have smaller size after strip
 rpath = true
 

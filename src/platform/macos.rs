@@ -426,6 +426,33 @@ fn write_plist_atomically(path: &str, body: &str) -> ResultType<()> {
     result.map_err(Into::into)
 }
 
+/// Starts the installed per-user `--server` LaunchAgent if it is not running.
+/// Returns false when it is not installed or launchd refuses (e.g. it was booted out).
+pub fn kickstart_server_agent() -> bool {
+    let label = format!("com.carriez.{}_server", crate::get_app_name());
+    if !std::path::Path::new(&format!("/Library/LaunchAgents/{label}.plist")).exists() {
+        return false;
+    }
+    let target = format!("gui/{}/{label}", unsafe { hbb_common::libc::getuid() });
+    match std::process::Command::new("launchctl")
+        .args(["kickstart", &target])
+        .status()
+    {
+        Ok(status) if status.success() => {
+            log::info!("launchctl kickstart {target}");
+            true
+        }
+        Ok(status) => {
+            log::warn!("launchctl kickstart {target} failed: {status}");
+            false
+        }
+        Err(err) => {
+            log::warn!("launchctl kickstart {target} failed: {err}");
+            false
+        }
+    }
+}
+
 pub fn write_plists() -> ResultType<()> {
     let daemon_plist_path = format!(
         "/Library/LaunchDaemons/com.carriez.{}_service.plist",
