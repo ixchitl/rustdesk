@@ -298,6 +298,7 @@ impl PasteboardContext {
                 &NSString::from_str(""),
                 &NSString::from_str(RUSTDESK_FILE_URL_OWNER_TYPE),
             );
+            let _lock = super::lock_pasteboard();
             self.pasteboard.clearContents();
             if !self
                 .pasteboard
