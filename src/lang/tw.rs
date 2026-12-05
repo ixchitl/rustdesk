@@ -834,5 +834,15 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "啟用 Unicode 輸入"),
         ("unicode-input-tip", "擷取 KeePassXC 自動輸入等工具傳送的 Unicode 文字。需要使用輸入來源 1。"),
         ("Remote terminal access requires an active desktop session", "若要存取遠端終端機，必須有作用中的桌面工作階段"),
+        ("Screen frame color", "邊框顏色"),
+        ("Width", "寬度"),
+        ("Opacity", "不透明度"),
+        ("Enable screen frame", "啟用螢幕邊框"),
+        ("Viewed", "被查看"),
+        ("Unviewed", "未被查看"),
+        ("Privacy", "隱私"),
+        ("Frame color", ""),
+        ("Viewed display frame color", ""),
+        ("Unviewed display frame color", ""),
     ].iter().cloned().collect();
 }

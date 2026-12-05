@@ -78,6 +78,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod screen_frame;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -808,6 +810,10 @@ impl Connection<'_> {
                                 break;
                             }
                         }
+                        #[cfg(target_os = "macos")]
+                        ipc::Data::ScreenFrameWindowIds(window_ids) => {
+                            scrap::set_excluded_window_ids(window_ids);
+                        }
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
@@ -1238,6 +1244,8 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                    conn.send_screen_frame_displays();
                     #[cfg(windows)]
                     conn.portable_check();
                     #[cfg(windows)]
