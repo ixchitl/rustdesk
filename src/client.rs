@@ -4188,7 +4188,6 @@ pub fn start_audio_thread() -> MediaSender {
     audio_sender
 }
 
-#[inline]
 /// Client side counterpart of the server `[perf]` log: where a received frame spends
 /// its time before it is shown. Enabled by `perf_log` in `RustDesk_perf.toml`.
 struct ClientPerf {
@@ -4278,6 +4277,7 @@ impl ClientPerf {
     }
 }
 
+#[inline]
 fn fps_calculate(
     skip_beginning: &mut usize,
     fps: &Arc<RwLock<Option<usize>>>,
