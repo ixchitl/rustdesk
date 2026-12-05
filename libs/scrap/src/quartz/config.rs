@@ -33,24 +33,27 @@ impl Config {
                 &self.queue_length as *const _ as *const c_void,
             );
 
-            let keys: [CFStringRef; 4] = [
+            // The encoder signals BT.601, matching the ScreenCaptureKit path.
+            let keys: [CFStringRef; 5] = [
                 kCGDisplayStreamShowCursor,
                 kCGDisplayStreamPreserveAspectRatio,
                 kCGDisplayStreamMinimumFrameTime,
                 kCGDisplayStreamQueueDepth,
+                kCGDisplayStreamYCbCrMatrix,
             ];
-            let values: [*mut c_void; 4] = [
+            let values: [*mut c_void; 5] = [
                 cfbool(self.cursor),
                 cfbool(self.letterbox),
                 throttle,
                 queue_length,
+                kCGDisplayStreamYCbCrMatrix_ITU_R_601_4 as *mut c_void,
             ];
 
             let res = CFDictionaryCreate(
                 ptr::null_mut(),
                 keys.as_ptr(),
                 values.as_ptr(),
-                4,
+                keys.len() as _,
                 &kCFTypeDictionaryKeyCallBacks,
                 &kCFTypeDictionaryValueCallBacks,
             );

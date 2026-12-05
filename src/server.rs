@@ -608,8 +608,10 @@ impl Server {
                 video_service_count += 1;
             }
         }
+        let tuning = scrap::perf::tuning();
+        scrap::quartz::MAX_HEIGHT.store(tuning.max_height, std::sync::atomic::Ordering::Relaxed);
         *scrap::quartz::ENABLE_RETINA.lock().unwrap() =
-            video_service_count < 2 && scrap::perf::tuning().retina;
+            video_service_count < 2 && tuning.retina;
     }
 }
 

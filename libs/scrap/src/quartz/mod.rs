@@ -13,7 +13,7 @@ mod frame;
 mod sck;
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -23,6 +23,8 @@ lazy_static::lazy_static! {
 }
 
 static EXCLUDED_WINDOW_IDS_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Upper bound of the captured height in pixels when retina is enabled, 0 = backing size.
+pub static MAX_HEIGHT: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_excluded_window_ids(mut window_ids: Vec<u32>) {
     window_ids.sort_unstable();

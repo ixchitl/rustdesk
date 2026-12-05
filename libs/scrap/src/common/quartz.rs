@@ -65,6 +65,11 @@ impl Capturer {
         let frame: FrameSlot = Arc::new((Mutex::new(None), Condvar::new()));
         let tuning = perf::tuning();
         let want_nv12 = tuning.nv12 && !NV12_BROKEN.load(Ordering::Relaxed);
+        let pixel_format = if want_nv12 {
+            quartz::PixelFormat::YCbCr420Video
+        } else {
+            quartz::PixelFormat::Argb8888
+        };
 
         let (excluded_window_ids, excluded_window_ids_generation) = quartz::excluded_window_ids();
         let inner = if uses_sck(tuning.sck) {
@@ -73,11 +78,7 @@ impl Capturer {
                 display.0,
                 display.width(),
                 display.height(),
-                if want_nv12 {
-                    quartz::PixelFormat::YCbCr420Video
-                } else {
-                    quartz::PixelFormat::Argb8888
-                },
+                pixel_format,
                 false,
                 &excluded_window_ids,
                 move |inner| store_frame(&f, inner),
@@ -97,7 +98,7 @@ impl Capturer {
                             display.0,
                             display.width(),
                             display.height(),
-                            quartz::PixelFormat::Argb8888,
+                            pixel_format,
                             Default::default(),
                             move |inner| store_frame(&f, inner),
                         )
@@ -112,7 +113,7 @@ impl Capturer {
                     display.0,
                     display.width(),
                     display.height(),
-                    quartz::PixelFormat::Argb8888,
+                    pixel_format,
                     Default::default(),
                     move |inner| store_frame(&f, inner),
                 )
@@ -124,7 +125,7 @@ impl Capturer {
             Backend::ScreenCaptureKit(_) => "sck",
             Backend::DisplayStream(_) => "legacy",
         });
-        let nv12 = want_nv12 && matches!(inner, Backend::ScreenCaptureKit(_));
+        let nv12 = want_nv12;
         perf::set_pixfmt(if nv12 { "nv12" } else { "bgra" });
         Ok(Capturer {
             inner,
@@ -184,11 +185,11 @@ impl crate::TraitCapturer for Capturer {
                             if !frame.surface_to_nv12(self.height()) {
                                 NV12_BROKEN.store(true, Ordering::Relaxed);
                                 hbb_common::log::warn!(
-                                    "ScreenCaptureKit frame is not NV12, recreate capturer with BGRA"
+                                    "Captured frame is not NV12, recreate capturer with BGRA"
                                 );
                                 return Err(io::Error::new(
                                     io::ErrorKind::Other,
-                                    "unexpected ScreenCaptureKit pixel format",
+                                    "unexpected captured pixel format",
                                 ));
                             }
                         } else {

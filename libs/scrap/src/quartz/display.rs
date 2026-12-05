@@ -38,7 +38,7 @@ impl Display {
         let w = unsafe { CGDisplayPixelsWide(self.0) };
         let s = self.scale();
         if s > 1.0 {
-            ((w as f64) * s).round() as usize
+            ((w as f64) * s).round() as usize & !1
         } else {
             w
         }
@@ -48,7 +48,7 @@ impl Display {
         let h = unsafe { CGDisplayPixelsHigh(self.0) };
         let s = self.scale();
         if s > 1.0 {
-            ((h as f64) * s).round() as usize
+            ((h as f64) * s).round() as usize & !1
         } else {
             h
         }
@@ -75,7 +75,12 @@ impl Display {
         if s > 1. {
             let enable_retina = super::ENABLE_RETINA.lock().unwrap().clone();
             if enable_retina {
-                return s;
+                let max_height = super::MAX_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+                let h = unsafe { CGDisplayPixelsHigh(self.0) };
+                if max_height == 0 || h == 0 {
+                    return s;
+                }
+                return s.min((max_height as f64 / h as f64).max(1.));
             }
         }
         1.

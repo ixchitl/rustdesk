@@ -162,6 +162,8 @@ extern "C" {
     pub static kCGDisplayStreamPreserveAspectRatio: CFStringRef;
     pub static kCGDisplayStreamMinimumFrameTime: CFStringRef;
     pub static kCGDisplayStreamQueueDepth: CFStringRef;
+    pub static kCGDisplayStreamYCbCrMatrix: CFStringRef;
+    pub static kCGDisplayStreamYCbCrMatrix_ITU_R_601_4: CFStringRef;
 
     pub fn CGDisplayStreamCreateWithDispatchQueue(
         display: u32,

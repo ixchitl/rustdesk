@@ -162,6 +162,10 @@ pub struct Tuning {
     pub lan_fps: bool,
     /// Wait for the VideoToolbox packet of the current frame (hwcodec `HWCODEC_VT_WAIT`).
     pub vt_wait: VtWait,
+    /// VideoToolbox low-latency rate control (hwcodec `HWCODEC_VT_LOW_LATENCY`).
+    pub vt_low_latency: bool,
+    /// Upper bound of the captured height in pixels when retina is on, 0 = backing size.
+    pub max_height: u32,
     pub perf_log: bool,
     pub perf_interval_ms: u64,
 }
@@ -180,6 +184,8 @@ impl Default for Tuning {
             key_spacing: true,
             lan_fps: true,
             vt_wait: VtWait::Auto,
+            vt_low_latency: true,
+            max_height: 0,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -218,6 +224,12 @@ impl Tuning {
                     }
                 }
                 "perf_log" => tuning.perf_log = flag,
+                "vt_low_latency" => tuning.vt_low_latency = flag,
+                "max_height" => {
+                    if let Ok(height) = value.parse::<u32>() {
+                        tuning.max_height = height;
+                    }
+                }
                 "perf_interval_ms" => {
                     if let Ok(ms) = value.parse::<u64>() {
                         tuning.perf_interval_ms = ms.clamp(200, 60_000);
@@ -276,6 +288,10 @@ pub fn tuning() -> Tuning {
         };
         hbb_common::log::info!("[perf-tuning] {:?} from {:?}", cache.tuning, path);
         std::env::set_var("HWCODEC_VT_WAIT", cache.tuning.vt_wait.env_value());
+        std::env::set_var(
+            "HWCODEC_VT_LOW_LATENCY",
+            if cache.tuning.vt_low_latency { "1" } else { "0" },
+        );
     }
     cache.tuning.clone()
 }
@@ -303,6 +319,11 @@ mod tests {
         assert_eq!(Tuning::parse("vt_wait = on").vt_wait, VtWait::On);
         assert_eq!(Tuning::parse("vt_wait=off").vt_wait, VtWait::Off);
         assert_eq!(Tuning::parse("vt_wait=auto").vt_wait, VtWait::Auto);
+        assert!(tuning.vt_low_latency);
+        assert!(!Tuning::parse("vt_low_latency = off").vt_low_latency);
+        assert_eq!(tuning.max_height, 0);
+        assert_eq!(Tuning::parse("max_height = 1440").max_height, 1440);
+        assert_eq!(Tuning::parse("max_height = abc").max_height, 0);
         assert_eq!(Tuning::parse(""), Tuning::default());
     }
 }
