@@ -65,6 +65,7 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+mod video_perf;
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -747,8 +748,19 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut perf = video_perf::VideoPerf::new(
+        sp.name(),
+        capture_width,
+        capture_height,
+        format!("{:?}", codec_format),
+        encoder.is_hardware(),
+    );
 
     while sp.ok() {
+        if perf.tuning_changed() {
+            log::info!("switch due to perf tuning changed");
+            bail!("SWITCH");
+        }
         #[cfg(target_os = "macos")]
         if vs.source.is_monitor()
             && allow_screen_frame
@@ -826,7 +838,10 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        let capture_begin = Instant::now();
+        let captured = c.frame(spf);
+        perf.on_capture(capture_begin.elapsed(), captured.is_ok());
+        let res = match captured {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -877,8 +892,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    let convert_begin = Instant::now();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    perf.on_convert(convert_begin.elapsed());
                     static_refresh.on_frame(&frame);
+                    let encode_begin = Instant::now();
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -892,6 +910,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    perf.on_encode(
+                        encode_begin.elapsed(),
+                        !result.send_conn_ids.is_empty(),
+                        false,
+                    );
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -945,6 +968,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
+                        let encode_begin = Instant::now();
                         let send_conn_ids = handle_one_frame(
                             display_idx,
                             &sp,
@@ -959,6 +983,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             capture_height,
                         )?
                         .send_conn_ids;
+                        perf.on_encode(encode_begin.elapsed(), !send_conn_ids.is_empty(), true);
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
@@ -1031,6 +1056,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        perf.on_wait(wait_begin.elapsed());
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1038,6 +1064,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         if elapsed < spf {
             std::thread::sleep(spf - elapsed);
         }
+        perf.on_iteration(elapsed, now.elapsed(), spf);
     }
 
     Ok(())
@@ -1318,6 +1345,7 @@ fn handle_one_frame(
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
+            video_perf::add_encoded_bytes(hbb_common::protobuf::Message::compute_size(&msg));
             recorder
                 .lock()
                 .unwrap()

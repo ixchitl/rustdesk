@@ -340,6 +340,30 @@ impl VideoQoS {
 
 // Basic functionality
 impl VideoQoS {
+    pub fn perf_snapshot(&self) -> hbb_common::serde_json::Value {
+        let users: Vec<_> = self
+            .users
+            .iter()
+            .map(|(id, user)| {
+                hbb_common::serde_json::json!({
+                    "id": id,
+                    "fps": user.delay.fps,
+                    "cap": user.fps_cap(),
+                    "custom_fps": user.custom_fps,
+                    "delay": user.delay.delay_history.back().copied(),
+                    "queue_delay": user.delay.avg_delay(),
+                    "rtt": user.delay.rtt_calculator.get_rtt(),
+                })
+            })
+            .collect();
+        hbb_common::serde_json::json!({
+            "fps": self.fps(),
+            "ratio": self.ratio,
+            "bitrate": self.bitrate_store,
+            "users": users,
+        })
+    }
+
     // Calculate seconds per frame based on current FPS
     pub fn spf(&self) -> Duration {
         Duration::from_secs_f32(1. / (self.fps() as f32))

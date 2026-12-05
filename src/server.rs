@@ -608,7 +608,8 @@ impl Server {
                 video_service_count += 1;
             }
         }
-        *scrap::quartz::ENABLE_RETINA.lock().unwrap() = video_service_count < 2;
+        *scrap::quartz::ENABLE_RETINA.lock().unwrap() =
+            video_service_count < 2 && scrap::perf::tuning().retina;
     }
 }
 

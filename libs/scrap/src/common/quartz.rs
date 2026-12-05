@@ -1,10 +1,16 @@
-use crate::{quartz, Frame, Pixfmt};
+use crate::{perf, quartz, Frame, Pixfmt};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::{io, mem};
+use std::{io, mem, time::Instant};
 
 pub fn uses_screen_capture_kit() -> bool {
-    // Keep the original capture path unless the local screen frame is enabled.
-    hbb_common::config::Config::get_bool_option(base::config::keys::OPTION_ALLOW_SCREEN_FRAME)
+    uses_sck(perf::tuning().sck)
+}
+
+fn uses_sck(prefer_sck: bool) -> bool {
+    (prefer_sck
+        || hbb_common::config::Config::get_bool_option(
+            base::config::keys::OPTION_ALLOW_SCREEN_FRAME,
+        ))
         && quartz::SckCapturer::is_available()
 }
 
@@ -34,14 +40,17 @@ pub struct Capturer {
     frame: Arc<Mutex<Option<quartz::Frame>>>,
     saved_raw_data: Vec<u8>, // for faster compare and copy
     excluded_window_ids_generation: u64,
+    compare: bool,
+    zero_copy: bool,
 }
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
         let frame = Arc::new(Mutex::new(None));
+        let tuning = perf::tuning();
 
         let (excluded_window_ids, excluded_window_ids_generation) = quartz::excluded_window_ids();
-        let inner = if uses_screen_capture_kit() {
+        let inner = if uses_sck(tuning.sck) {
             let f = frame.clone();
             match quartz::SckCapturer::new(
                 display.0,
@@ -100,11 +109,17 @@ impl Capturer {
             )
         };
 
+        perf::set_backend(match &inner {
+            Backend::ScreenCaptureKit(_) => "sck",
+            Backend::DisplayStream(_) => "legacy",
+        });
         Ok(Capturer {
             inner,
             frame,
             saved_raw_data: Vec::new(),
             excluded_window_ids_generation,
+            compare: tuning.compare,
+            zero_copy: tuning.zero_copy,
         })
     }
 
@@ -142,8 +157,16 @@ impl crate::TraitCapturer for Capturer {
 
                 match frame {
                     Some(mut frame) => {
-                        crate::would_block_if_equal(&mut self.saved_raw_data, frame.inner())?;
-                        frame.surface_to_bgra(self.height());
+                        if self.compare {
+                            let start = Instant::now();
+                            let equal =
+                                crate::would_block_if_equal(&mut self.saved_raw_data, frame.inner());
+                            perf::record(perf::Stage::Compare, start.elapsed());
+                            equal?;
+                        }
+                        let start = Instant::now();
+                        frame.surface_to_bgra(self.height(), self.zero_copy);
+                        perf::record(perf::Stage::Copy, start.elapsed());
                         Ok(Frame::PixelBuffer(PixelBuffer {
                             source: PixelSource::Screen(frame),
                             width: self.width(),
@@ -275,12 +298,12 @@ impl Display {
 
 #[cfg(test)]
 mod tests {
-    use super::uses_screen_capture_kit;
+    use super::uses_sck;
     use base::config::keys::OPTION_ALLOW_SCREEN_FRAME;
     use hbb_common::config::OVERWRITE_SETTINGS;
 
     #[test]
-    fn screen_capture_kit_requires_screen_frame_opt_in() {
+    fn screen_capture_kit_follows_tuning_or_screen_frame_opt_in() {
         let previous = OVERWRITE_SETTINGS
             .write()
             .unwrap()
@@ -290,7 +313,7 @@ mod tests {
                 .write()
                 .unwrap()
                 .insert(OPTION_ALLOW_SCREEN_FRAME.into(), value.into());
-            uses_screen_capture_kit()
+            (uses_sck(false), uses_sck(true))
         });
         let mut options = OVERWRITE_SETTINGS.write().unwrap();
         if let Some(value) = previous {
@@ -299,9 +322,14 @@ mod tests {
             options.remove(OPTION_ALLOW_SCREEN_FRAME);
         }
         drop(options);
+        let available = crate::quartz::SckCapturer::is_available();
         assert_eq!(
             actual,
-            [false, false, crate::quartz::SckCapturer::is_available()]
+            [
+                (false, available),
+                (false, available),
+                (available, available)
+            ]
         );
     }
 }
