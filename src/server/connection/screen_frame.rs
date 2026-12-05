@@ -4,7 +4,7 @@ use crate::{
     server::{display_service, service::Subscriber, video_service::VideoSource},
 };
 
-impl Connection {
+impl Connection<'_> {
     pub(super) fn send_screen_frame_displays(&self) {
         if !self.authorized || !self.is_remote() {
             return;
