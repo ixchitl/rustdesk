@@ -1,6 +1,21 @@
 use crate::{perf, quartz, Frame, Pixfmt};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::{io, mem, time::Instant};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Condvar, Mutex, TryLockError,
+};
+use std::{io, mem, time::Duration, time::Instant};
+
+type FrameSlot = Arc<(Mutex<Option<quartz::Frame>>, Condvar)>;
+
+// Set when a ScreenCaptureKit surface turns out not to be bi-planar, so the
+// capturer is recreated with BGRA instead of failing repeatedly.
+static NV12_BROKEN: AtomicBool = AtomicBool::new(false);
+
+fn store_frame(slot: &FrameSlot, frame: quartz::Frame) {
+    let (lock, cvar) = &**slot;
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(frame);
+    cvar.notify_one();
+}
 
 pub fn uses_screen_capture_kit() -> bool {
     uses_sck(perf::tuning().sck)
@@ -37,7 +52,8 @@ impl Backend {
 
 pub struct Capturer {
     inner: Backend,
-    frame: Arc<Mutex<Option<quartz::Frame>>>,
+    frame: FrameSlot,
+    nv12: bool,
     saved_raw_data: Vec<u8>, // for faster compare and copy
     excluded_window_ids_generation: u64,
     compare: bool,
@@ -46,8 +62,9 @@ pub struct Capturer {
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
-        let frame = Arc::new(Mutex::new(None));
+        let frame: FrameSlot = Arc::new((Mutex::new(None), Condvar::new()));
         let tuning = perf::tuning();
+        let want_nv12 = tuning.nv12 && !NV12_BROKEN.load(Ordering::Relaxed);
 
         let (excluded_window_ids, excluded_window_ids_generation) = quartz::excluded_window_ids();
         let inner = if uses_sck(tuning.sck) {
@@ -56,12 +73,14 @@ impl Capturer {
                 display.0,
                 display.width(),
                 display.height(),
-                quartz::PixelFormat::Argb8888,
+                if want_nv12 {
+                    quartz::PixelFormat::YCbCr420Video
+                } else {
+                    quartz::PixelFormat::Argb8888
+                },
                 false,
                 &excluded_window_ids,
-                move |inner| {
-                    *f.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(inner);
-                },
+                move |inner| store_frame(&f, inner),
             ) {
                 Ok(capturer) => Backend::ScreenCaptureKit(capturer),
                 // A legacy fallback would request the same missing permission on each retry.
@@ -80,11 +99,7 @@ impl Capturer {
                             display.height(),
                             quartz::PixelFormat::Argb8888,
                             Default::default(),
-                            move |inner| {
-                                if let Ok(mut f) = f.lock() {
-                                    *f = Some(inner);
-                                }
-                            },
+                            move |inner| store_frame(&f, inner),
                         )
                         .map_err(|_| io::Error::from(io::ErrorKind::Other))?,
                     )
@@ -99,11 +114,7 @@ impl Capturer {
                     display.height(),
                     quartz::PixelFormat::Argb8888,
                     Default::default(),
-                    move |inner| {
-                        if let Ok(mut f) = f.lock() {
-                            *f = Some(inner);
-                        }
-                    },
+                    move |inner| store_frame(&f, inner),
                 )
                 .map_err(|_| io::Error::from(io::ErrorKind::Other))?,
             )
@@ -113,9 +124,12 @@ impl Capturer {
             Backend::ScreenCaptureKit(_) => "sck",
             Backend::DisplayStream(_) => "legacy",
         });
+        let nv12 = want_nv12 && matches!(inner, Backend::ScreenCaptureKit(_));
+        perf::set_pixfmt(if nv12 { "nv12" } else { "bgra" });
         Ok(Capturer {
             inner,
             frame,
+            nv12,
             saved_raw_data: Vec::new(),
             excluded_window_ids_generation,
             compare: tuning.compare,
@@ -150,13 +164,14 @@ impl crate::TraitCapturer for Capturer {
                 self.excluded_window_ids_generation = generation;
             }
         }
-        match self.frame.try_lock() {
+        match self.frame.0.try_lock() {
             Ok(mut handle) => {
                 let mut frame = None;
                 mem::swap(&mut frame, &mut handle);
 
                 match frame {
                     Some(mut frame) => {
+                        frame.lock();
                         if self.compare {
                             let start = Instant::now();
                             let equal =
@@ -165,7 +180,20 @@ impl crate::TraitCapturer for Capturer {
                             equal?;
                         }
                         let start = Instant::now();
-                        frame.surface_to_bgra(self.height(), self.zero_copy);
+                        if self.nv12 {
+                            if !frame.surface_to_nv12(self.height()) {
+                                NV12_BROKEN.store(true, Ordering::Relaxed);
+                                hbb_common::log::warn!(
+                                    "ScreenCaptureKit frame is not NV12, recreate capturer with BGRA"
+                                );
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Other,
+                                    "unexpected ScreenCaptureKit pixel format",
+                                ));
+                            }
+                        } else {
+                            frame.surface_to_bgra(self.height(), self.zero_copy);
+                        }
                         perf::record(perf::Stage::Copy, start.elapsed());
                         Ok(Frame::PixelBuffer(PixelBuffer {
                             source: PixelSource::Screen(frame),
@@ -182,6 +210,12 @@ impl crate::TraitCapturer for Capturer {
 
             Err(TryLockError::Poisoned(..)) => Err(io::ErrorKind::Other.into()),
         }
+    }
+
+    fn wait_frame(&mut self, timeout: Duration) {
+        let (lock, cvar) = &*self.frame;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = cvar.wait_timeout_while(guard, timeout, |frame| frame.is_none());
     }
 }
 
@@ -220,6 +254,16 @@ impl<'a> PixelBuffer<'a> {
     }
 }
 
+impl<'a> PixelBuffer<'a> {
+    /// The interleaved UV plane and its stride when the buffer is NV12.
+    pub fn uv_plane(&self) -> Option<(&[u8], usize)> {
+        match &self.source {
+            PixelSource::Screen(frame) => frame.uv_plane(),
+            PixelSource::Bytes { .. } => None,
+        }
+    }
+}
+
 impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     fn data(&self) -> &[u8] {
         match &self.source {
@@ -238,13 +282,17 @@ impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
 
     fn stride(&self) -> Vec<usize> {
         match &self.source {
-            PixelSource::Screen(frame) => vec![frame.stride()],
+            PixelSource::Screen(frame) => match frame.uv_plane() {
+                Some((_, uv_stride)) => vec![frame.stride(), uv_stride],
+                None => vec![frame.stride()],
+            },
             PixelSource::Bytes { stride, .. } => vec![*stride],
         }
     }
 
     fn pixfmt(&self) -> Pixfmt {
         match &self.source {
+            PixelSource::Screen(frame) if frame.is_nv12() => Pixfmt::NV12,
             PixelSource::Screen(_) => Pixfmt::BGRA,
             PixelSource::Bytes { pixfmt, .. } => *pixfmt,
         }

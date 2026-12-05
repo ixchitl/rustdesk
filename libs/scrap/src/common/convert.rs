@@ -191,6 +191,104 @@ pub fn convert_to_yuv(
                 src_height as _,
             ));
         }
+        #[cfg(target_os = "macos")]
+        (crate::Pixfmt::NV12, _) => {
+            let Some((src_uv, src_stride_uv)) = captured.uv_plane() else {
+                bail!("NV12 buffer without UV plane");
+            };
+            let src_stride_y = src_stride[0];
+            let chroma_h = (src_height + 1) / 2;
+            let row_bytes = (src_width + 1) / 2 * 2;
+            if src.len() < src_stride_y * src_height || src_uv.len() < src_stride_uv * chroma_h {
+                bail!("wrong NV12 plane size");
+            }
+            match dst_fmt.pixfmt {
+                crate::Pixfmt::NV12 => {
+                    let dst_stride_y = dst_fmt.stride[0];
+                    let dst_stride_uv = dst_fmt.stride[1];
+                    dst.resize(
+                        align(dst_fmt.h) * (align(dst_stride_y) + align(dst_stride_uv / 2)),
+                        0,
+                    );
+                    if dst.len() < dst_fmt.u + dst_stride_uv * chroma_h
+                        || dst_stride_y < src_width
+                        || dst_stride_uv < row_bytes
+                    {
+                        bail!("NV12 destination too small");
+                    }
+                    for row in 0..src_height {
+                        let s = row * src_stride_y;
+                        let d = row * dst_stride_y;
+                        dst[d..d + src_width].copy_from_slice(&src[s..s + src_width]);
+                    }
+                    for row in 0..chroma_h {
+                        let s = row * src_stride_uv;
+                        let d = dst_fmt.u + row * dst_stride_uv;
+                        dst[d..d + row_bytes].copy_from_slice(&src_uv[s..s + row_bytes]);
+                    }
+                }
+                crate::Pixfmt::I420 => {
+                    let dst_stride_y = dst_fmt.stride[0];
+                    let dst_stride_uv = dst_fmt.stride[1];
+                    dst.resize(dst_fmt.h * dst_stride_y * 2, 0);
+                    let dst_y = dst.as_mut_ptr();
+                    let dst_u = dst[dst_fmt.u..].as_mut_ptr();
+                    let dst_v = dst[dst_fmt.v..].as_mut_ptr();
+                    call_yuv!(NV12ToI420(
+                        src.as_ptr(),
+                        src_stride_y as _,
+                        src_uv.as_ptr(),
+                        src_stride_uv as _,
+                        dst_y,
+                        dst_stride_y as _,
+                        dst_u,
+                        dst_stride_uv as _,
+                        dst_v,
+                        dst_stride_uv as _,
+                        src_width as _,
+                        src_height as _,
+                    ));
+                }
+                crate::Pixfmt::I444 => {
+                    let mid_stride = src_width * 4;
+                    mid_data.resize(mid_stride * src_height, 0);
+                    call_yuv!(NV12ToARGB(
+                        src.as_ptr(),
+                        src_stride_y as _,
+                        src_uv.as_ptr(),
+                        src_stride_uv as _,
+                        mid_data.as_mut_ptr(),
+                        mid_stride as _,
+                        src_width as _,
+                        src_height as _,
+                    ));
+                    let dst_stride_y = dst_fmt.stride[0];
+                    let dst_stride_u = dst_fmt.stride[1];
+                    let dst_stride_v = dst_fmt.stride[2];
+                    dst.resize(
+                        align(dst_fmt.h)
+                            * (align(dst_stride_y) + align(dst_stride_u) + align(dst_stride_v)),
+                        0,
+                    );
+                    let dst_y = dst.as_mut_ptr();
+                    let dst_u = dst[dst_fmt.u..].as_mut_ptr();
+                    let dst_v = dst[dst_fmt.v..].as_mut_ptr();
+                    call_yuv!(ARGBToI444(
+                        mid_data.as_ptr(),
+                        mid_stride as _,
+                        dst_y,
+                        dst_stride_y as _,
+                        dst_u,
+                        dst_stride_u as _,
+                        dst_v,
+                        dst_stride_v as _,
+                        src_width as _,
+                        src_height as _,
+                    ));
+                }
+                _ => bail!(unsupported),
+            }
+        }
         _ => {
             bail!(unsupported);
         }
@@ -233,4 +331,29 @@ pub fn convert(captured: &PixelBuffer, pixfmt: crate::Pixfmt, dst: &mut Vec<u8>)
         }
     }
     Ok(())
+}
+
+/// RGBA bytes of an NV12 screen frame, for screenshots.
+#[cfg(target_os = "macos")]
+pub fn nv12_to_rgba(captured: &PixelBuffer) -> ResultType<Vec<u8>> {
+    let Some((src_uv, src_stride_uv)) = captured.uv_plane() else {
+        bail!("NV12 buffer without UV plane");
+    };
+    let (w, h) = (captured.width(), captured.height());
+    let src_stride_y = captured.stride()[0];
+    if captured.data().len() < src_stride_y * h || src_uv.len() < src_stride_uv * ((h + 1) / 2) {
+        bail!("wrong NV12 plane size");
+    }
+    let mut rgba = vec![0u8; w * h * 4];
+    call_yuv!(NV12ToABGR(
+        captured.data().as_ptr(),
+        src_stride_y as _,
+        src_uv.as_ptr(),
+        src_stride_uv as _,
+        rgba.as_mut_ptr(),
+        (w * 4) as _,
+        w as _,
+        h as _,
+    ));
+    Ok(rgba)
 }

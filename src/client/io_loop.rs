@@ -1581,6 +1581,10 @@ impl<T: InvokeUiSession> Remote<T> {
             custom_fps = 30;
         }
         let inactive_threshold = 15;
+        // On a direct connection, tolerate a little more queueing and back off gently,
+        // instead of dropping to 90% of the measured decode fps on every 2-frame burst.
+        let lan = direct && scrap::perf::tuning().lan_fps;
+        let (queue_tolerance, idle_checks) = if lan { (2, 1) } else { (1, 3) };
         let max_queue_len = self
             .video_threads
             .iter()
@@ -1616,17 +1620,19 @@ impl<T: InvokeUiSession> Remote<T> {
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            if len > queue_tolerance && last_auto_fps > limited_fps
+                || len > std::cmp::max(queue_tolerance, decode_fps / 2)
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
-            if len <= 1 {
+            if len <= queue_tolerance {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                if ctl.idle_counter > idle_checks && last_auto_fps + 3 <= limited_fps {
                     return Some(true);
                 }
             }
-            if len > 1 {
+            if len > queue_tolerance {
                 ctl.idle_counter = 0;
             }
             None
@@ -1639,6 +1645,11 @@ impl<T: InvokeUiSession> Remote<T> {
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {
                 auto_fps = limited_fps / 2;
+            }
+            if lan && should_decrease {
+                if let Some(last) = last_auto_fps {
+                    auto_fps = std::cmp::max(auto_fps, last * 85 / 100).min(last);
+                }
             }
             if auto_fps < 1 {
                 auto_fps = 1;

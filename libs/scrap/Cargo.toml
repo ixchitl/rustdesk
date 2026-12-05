@@ -73,7 +73,8 @@ gstreamer-video = { version = "0.16", optional = true }
 zbus = { version = "3.15", optional = true }
 
 [dependencies.hwcodec]
-git = "https://github.com/rustdesk-org/hwcodec"
+git = "https://github.com/ixchitl/hwcodec"
+rev = "3cdcf40e41f03c8b862d7cb21c06d8952bd4bbf7"
 optional = true
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]

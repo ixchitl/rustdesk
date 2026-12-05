@@ -731,6 +731,11 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
+    let perf_tuning = scrap::perf::tuning();
+    // Whether the latest encode call produced a packet. A latency-free encoder
+    // (or VideoToolbox waiting for its output) leaves nothing to flush by repeating.
+    let mut last_encode_emitted = false;
+    let mut last_would_block = false;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
@@ -845,6 +850,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    scrap::perf::on_new_frame_captured();
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -915,6 +921,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         !result.send_conn_ids.is_empty(),
                         false,
                     );
+                    last_encode_emitted = !result.send_conn_ids.is_empty();
+                    if last_encode_emitted {
+                        scrap::perf::on_new_frame_sent();
+                    }
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -932,6 +942,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             Err(err) => Err(err),
         };
 
+        last_would_block = matches!(&res, Err(e) if e.kind() == WouldBlock);
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
                 #[cfg(windows)]
@@ -964,7 +975,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
+                if !encoder.latency_free()
+                    && yuv.len() > 0
+                    && (!perf_tuning.smart_repeat || !last_encode_emitted)
+                {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
@@ -984,6 +998,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         )?
                         .send_conn_ids;
                         perf.on_encode(encode_begin.elapsed(), !send_conn_ids.is_empty(), true);
+                        last_encode_emitted = !send_conn_ids.is_empty();
+                        if last_encode_emitted {
+                            scrap::perf::on_new_frame_sent();
+                        }
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
@@ -1062,7 +1080,13 @@ fn run(vs: VideoService) -> ResultType<()> {
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
         if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+            if perf_tuning.event_wait && last_would_block {
+                // Nothing new was captured: handle the next frame as soon as it arrives
+                // instead of polling, which adds up to one frame interval of latency.
+                c.wait_frame(spf - elapsed);
+            } else {
+                std::thread::sleep(spf - elapsed);
+            }
         }
         perf.on_iteration(elapsed, now.elapsed(), spf);
     }
@@ -1557,6 +1581,10 @@ fn get_rgba_from_pixelbuf<'a>(pixbuf: &scrap::PixelBuffer<'a>) -> ResultType<Vec
     let Some(s) = stride.get(0) else {
         bail!("Invalid pixel buf stride.")
     };
+    #[cfg(target_os = "macos")]
+    if pixbuf.pixfmt() == scrap::Pixfmt::NV12 {
+        return scrap::nv12_to_rgba(pixbuf);
+    }
 
     if *s == w * 4 {
         let mut rgba = vec![];

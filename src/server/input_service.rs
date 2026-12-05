@@ -905,8 +905,7 @@ pub fn handle_mouse(
     #[cfg(target_os = "macos")]
     {
         // having GUI (--server has tray, it is GUI too), run main GUI thread, otherwise crash
-        let evt = evt.clone();
-        QUEUE.exec_async(move || handle_mouse_(&evt, conn, username, argb, simulate, show_cursor));
+        mac_input::handle_mouse(evt, conn, username, argb, simulate, show_cursor);
         return;
     }
     #[cfg(windows)]
@@ -1585,7 +1584,27 @@ pub fn handle_key(evt: &KeyEvent) {
 pub fn handle_key(evt: &KeyEvent) {
     // having GUI, run main GUI thread, otherwise crash
     let evt = evt.clone();
-    QUEUE.exec_async(move || handle_key_(&evt));
+    let key_spacing = scrap::perf::tuning().key_spacing;
+    if key_spacing {
+        mac_input::wait_key_spacing();
+    }
+    let received = Instant::now();
+    let pending_move = mac_input::take_pending_move();
+    QUEUE.exec_async(move || {
+        if let Some(pending_move) = pending_move {
+            mac_input::run_move(pending_move);
+        }
+        scrap::perf::record(scrap::perf::Stage::InputQueue, received.elapsed());
+        let start = Instant::now();
+        handle_key_(&evt);
+        scrap::perf::record(scrap::perf::Stage::InputPost, start.elapsed());
+        scrap::perf::mark_input();
+    });
+    if key_spacing {
+        // Only the next key waits for the spacing below, mouse input is not held up.
+        mac_input::mark_key_sent();
+        return;
+    }
     // Key sleep is required for macOS.
     // If we don't sleep, the key press/release events may not take effect.
     //
@@ -2828,5 +2847,159 @@ mod peer_abs_sample_tests {
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
+    }
+}
+
+/// macOS input dispatch to the main queue.
+///
+/// Every CGEventPost is a synchronous round trip to WindowServer. When it is slow,
+/// queuing every absolute move makes the remote cursor trail behind and delays clicks
+/// behind stale moves (rustdesk/rustdesk#16955). Pending absolute moves are coalesced
+/// into the latest one; every other mouse event is an ordering barrier.
+#[cfg(target_os = "macos")]
+mod mac_input {
+    use super::*;
+
+    pub(super) struct MouseArgs {
+        evt: MouseEvent,
+        conn: i32,
+        username: String,
+        argb: u32,
+        simulate: bool,
+        show_cursor: bool,
+        received: Instant,
+        epoch: u64,
+    }
+
+    #[derive(Default)]
+    struct Coalescer {
+        pending: Option<MouseArgs>,
+        epoch: u64,
+        scheduled: Option<u64>,
+    }
+
+    lazy_static::lazy_static! {
+        static ref COALESCER: Mutex<Coalescer> = Mutex::new(Coalescer::default());
+        static ref LAST_KEY: Mutex<Option<Instant>> = Mutex::new(None);
+    }
+
+    const KEY_SPACING: Duration = Duration::from_millis(12);
+
+    fn run(args: MouseArgs) {
+        scrap::perf::record(scrap::perf::Stage::InputQueue, args.received.elapsed());
+        let start = Instant::now();
+        handle_mouse_(
+            &args.evt,
+            args.conn,
+            args.username,
+            args.argb,
+            args.simulate,
+            args.show_cursor,
+        );
+        if args.simulate {
+            scrap::perf::record(scrap::perf::Stage::InputPost, start.elapsed());
+            scrap::perf::mark_input();
+        }
+    }
+
+    fn run_pending(epoch: u64) {
+        let args = {
+            let mut c = COALESCER.lock().unwrap();
+            if c.scheduled == Some(epoch) {
+                c.scheduled = None;
+            }
+            match &c.pending {
+                Some(p) if p.epoch == epoch => c.pending.take(),
+                _ => None,
+            }
+        };
+        if let Some(args) = args {
+            run(args);
+        }
+    }
+
+    pub(super) fn handle_mouse(
+        evt: &MouseEvent,
+        conn: i32,
+        username: String,
+        argb: u32,
+        simulate: bool,
+        show_cursor: bool,
+    ) {
+        let mut args = MouseArgs {
+            evt: evt.clone(),
+            conn,
+            username,
+            argb,
+            simulate,
+            show_cursor,
+            received: Instant::now(),
+            epoch: 0,
+        };
+        let is_move = evt.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_MOVE;
+        if is_move && scrap::perf::tuning().coalesce_mouse {
+            let mut c = COALESCER.lock().unwrap();
+            if c.pending.as_ref().map(|p| p.conn != conn).unwrap_or(false) {
+                // Moves of another connection are not replaceable, run them first.
+                let other = c.pending.take();
+                c.epoch += 1;
+                c.scheduled = None;
+                QUEUE.exec_async(move || {
+                    if let Some(other) = other {
+                        run(other);
+                    }
+                });
+            }
+            if c.pending.is_some() {
+                scrap::perf::add_coalesced(1);
+            }
+            args.epoch = c.epoch;
+            c.pending = Some(args);
+            if c.scheduled != Some(c.epoch) {
+                let epoch = c.epoch;
+                c.scheduled = Some(epoch);
+                QUEUE.exec_async(move || run_pending(epoch));
+            }
+            return;
+        }
+        let pending = {
+            let mut c = COALESCER.lock().unwrap();
+            c.epoch += 1;
+            c.scheduled = None;
+            c.pending.take()
+        };
+        QUEUE.exec_async(move || {
+            if let Some(pending) = pending {
+                run(pending);
+            }
+            run(args);
+        });
+    }
+
+    /// A key event is an ordering barrier too: moves queued before it run before it.
+    pub(super) fn take_pending_move() -> Option<MouseArgs> {
+        let mut c = COALESCER.lock().unwrap();
+        c.epoch += 1;
+        c.scheduled = None;
+        c.pending.take()
+    }
+
+    pub(super) fn run_move(args: MouseArgs) {
+        run(args);
+    }
+
+    /// Keeps at least `KEY_SPACING` between two key events, see `key_sleep`.
+    pub(super) fn wait_key_spacing() {
+        let last = *LAST_KEY.lock().unwrap();
+        if let Some(last) = last {
+            // `thread::sleep` may oversleep a lot under launchd, see `key_sleep`.
+            while last.elapsed() < KEY_SPACING {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    pub(super) fn mark_key_sent() {
+        *LAST_KEY.lock().unwrap() = Some(Instant::now());
     }
 }

@@ -13,14 +13,78 @@ pub const TUNING_FILE: &str = "RustDesk_perf.toml";
 pub enum Stage {
     Compare = 0,
     Copy = 1,
+    /// Input received by the connection until it starts running on the main queue.
+    InputQueue = 2,
+    /// Time spent injecting one input event (CGEventPost on macOS).
+    InputPost = 3,
+    /// Injected input until the next newly captured frame.
+    InputToCapture = 4,
+    /// Injected input until that frame has been encoded and handed to the connections.
+    InputToSend = 5,
 }
 
-const STAGE_COUNT: usize = 2;
+const STAGE_COUNT: usize = 6;
 
-static COUNTS: [AtomicU64; STAGE_COUNT] = [AtomicU64::new(0), AtomicU64::new(0)];
-static SUM_US: [AtomicU64; STAGE_COUNT] = [AtomicU64::new(0), AtomicU64::new(0)];
-static MAX_US: [AtomicU64; STAGE_COUNT] = [AtomicU64::new(0), AtomicU64::new(0)];
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+static COUNTS: [AtomicU64; STAGE_COUNT] = [ZERO; STAGE_COUNT];
+static SUM_US: [AtomicU64; STAGE_COUNT] = [ZERO; STAGE_COUNT];
+static MAX_US: [AtomicU64; STAGE_COUNT] = [ZERO; STAGE_COUNT];
 static BACKEND: Mutex<&'static str> = Mutex::new("default");
+static PIXFMT: Mutex<&'static str> = Mutex::new("bgra");
+static COALESCED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds since `EPOCH` of the latest injected input not yet seen on screen, 0 if none.
+static PENDING_INPUT_US: AtomicU64 = AtomicU64::new(0);
+/// Same input, kept until the frame captured after it has been sent.
+static CAPTURED_INPUT_US: AtomicU64 = AtomicU64::new(0);
+
+lazy_static::lazy_static! {
+    static ref EPOCH: Instant = Instant::now();
+}
+
+fn now_us() -> u64 {
+    EPOCH.elapsed().as_micros() as u64 + 1
+}
+
+pub fn set_pixfmt(name: &'static str) {
+    *PIXFMT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = name;
+}
+
+pub fn pixfmt() -> &'static str {
+    *PIXFMT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn add_coalesced(n: u64) {
+    COALESCED.fetch_add(n, Ordering::Relaxed);
+}
+
+pub fn take_coalesced() -> u64 {
+    COALESCED.swap(0, Ordering::Relaxed)
+}
+
+/// Called after an input event has been injected. Only the first input since the
+/// last captured frame is kept, which measures the worst case of that frame.
+pub fn mark_input() {
+    let _ = PENDING_INPUT_US.compare_exchange(0, now_us(), Ordering::AcqRel, Ordering::Relaxed);
+}
+
+/// Called when a new frame has been captured.
+pub fn on_new_frame_captured() {
+    let at = PENDING_INPUT_US.swap(0, Ordering::AcqRel);
+    if at > 0 {
+        let now = now_us();
+        record(Stage::InputToCapture, Duration::from_micros(now.saturating_sub(at)));
+        CAPTURED_INPUT_US.store(at, Ordering::Release);
+    }
+}
+
+/// Called when the frame captured after an input has been sent.
+pub fn on_new_frame_sent() {
+    let at = CAPTURED_INPUT_US.swap(0, Ordering::AcqRel);
+    if at > 0 {
+        record(Stage::InputToSend, Duration::from_micros(now_us().saturating_sub(at)));
+    }
+}
 
 pub fn set_backend(name: &'static str) {
     *BACKEND.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = name;
@@ -67,6 +131,12 @@ pub struct Tuning {
     pub retina: bool,
     pub compare: bool,
     pub zero_copy: bool,
+    pub nv12: bool,
+    pub event_wait: bool,
+    pub smart_repeat: bool,
+    pub coalesce_mouse: bool,
+    pub key_spacing: bool,
+    pub lan_fps: bool,
     pub perf_log: bool,
     pub perf_interval_ms: u64,
 }
@@ -78,6 +148,12 @@ impl Default for Tuning {
             retina: true,
             compare: false,
             zero_copy: true,
+            nv12: true,
+            event_wait: true,
+            smart_repeat: true,
+            coalesce_mouse: true,
+            key_spacing: true,
+            lan_fps: true,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -100,6 +176,12 @@ impl Tuning {
                 "retina" => tuning.retina = flag,
                 "compare" => tuning.compare = flag,
                 "zero_copy" => tuning.zero_copy = flag,
+                "nv12" => tuning.nv12 = flag,
+                "event_wait" => tuning.event_wait = flag,
+                "smart_repeat" => tuning.smart_repeat = flag,
+                "coalesce_mouse" => tuning.coalesce_mouse = flag,
+                "key_spacing" => tuning.key_spacing = flag,
+                "lan_fps" => tuning.lan_fps = flag,
                 "perf_log" => tuning.perf_log = flag,
                 "perf_interval_ms" => {
                     if let Ok(ms) = value.parse::<u64>() {
@@ -169,12 +251,15 @@ mod tests {
     #[test]
     fn parse_tuning() {
         let tuning = Tuning::parse(
-            "capture = legacy\nretina=off # comment\ncompare = \"on\"\nzero_copy=no\nperf_interval_ms = 1000\n",
+            "capture = legacy\nretina=off # comment\ncompare = \"on\"\nzero_copy=no\nnv12=off\nevent_wait=0\nperf_interval_ms = 1000\n",
         );
         assert!(!tuning.sck);
         assert!(!tuning.retina);
         assert!(tuning.compare);
         assert!(!tuning.zero_copy);
+        assert!(!tuning.nv12);
+        assert!(!tuning.event_wait);
+        assert!(tuning.smart_repeat);
         assert_eq!(tuning.perf_interval_ms, 1000);
         assert_eq!(Tuning::parse(""), Tuning::default());
     }

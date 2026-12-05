@@ -135,6 +135,11 @@ pub trait TraitCapturer {
     #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
 
+    /// Block for at most `timeout`, returning early once a new frame is available.
+    fn wait_frame(&mut self, timeout: std::time::Duration) {
+        std::thread::sleep(timeout);
+    }
+
     #[cfg(windows)]
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]

@@ -1,3 +1,4 @@
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -191,6 +192,7 @@ static SCContentFilter *ScrapSckBuildFilter(
 - (BOOL)startWithDisplayID:(CGDirectDisplayID)displayID
                      width:(size_t)width
                     height:(size_t)height
+               pixelFormat:(uint32_t)pixelFormat
                     cursor:(BOOL)cursor
          excludedWindowIDs:(const uint32_t *)windowIDs
                windowCount:(size_t)windowCount
@@ -207,6 +209,7 @@ static SCContentFilter *ScrapSckBuildFilter(
 - (BOOL)startWithDisplayID:(CGDirectDisplayID)displayID
                      width:(size_t)width
                     height:(size_t)height
+               pixelFormat:(uint32_t)pixelFormat
                     cursor:(BOOL)cursor
          excludedWindowIDs:(const uint32_t *)windowIDs
                windowCount:(size_t)windowCount
@@ -242,7 +245,11 @@ static SCContentFilter *ScrapSckBuildFilter(
     configuration.width = width;
     configuration.height = height;
     configuration.minimumFrameInterval = kCMTimeZero;
-    configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+    configuration.pixelFormat = pixelFormat;
+    if (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        // Match libyuv ARGBToNV12 (BT.601, video range) so colors stay the same.
+        configuration.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+    }
     configuration.queueDepth = 3;
     configuration.showsCursor = cursor;
     configuration.scalesToFit = YES;
@@ -431,6 +438,7 @@ bool scrap_sck_is_available(void) {
 void *scrap_sck_create(uint32_t displayID,
                        size_t width,
                        size_t height,
+                       uint32_t pixelFormat,
                        bool cursor,
                        const uint32_t *windowIDs,
                        size_t windowCount,
@@ -451,6 +459,7 @@ void *scrap_sck_create(uint32_t displayID,
         if (![capture startWithDisplayID:displayID
                                    width:width
                                   height:height
+                             pixelFormat:pixelFormat
                                   cursor:cursor
                        excludedWindowIDs:windowIDs
                              windowCount:windowCount

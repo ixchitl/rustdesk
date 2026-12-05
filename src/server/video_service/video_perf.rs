@@ -103,6 +103,11 @@ impl VideoPerf {
         }
         scrap::perf::take(scrap::perf::Stage::Compare);
         scrap::perf::take(scrap::perf::Stage::Copy);
+        scrap::perf::take(scrap::perf::Stage::InputQueue);
+        scrap::perf::take(scrap::perf::Stage::InputPost);
+        scrap::perf::take(scrap::perf::Stage::InputToCapture);
+        scrap::perf::take(scrap::perf::Stage::InputToSend);
+        scrap::perf::take_coalesced();
         take_encoded_bytes();
         VideoPerf {
             tuning: tuning.clone(),
@@ -196,6 +201,7 @@ impl VideoPerf {
                 "codec": self.codec,
                 "hw": self.hardware,
                 "backend": scrap::perf::backend(),
+                "pixfmt": scrap::perf::pixfmt(),
                 "target_fps": round2(1. / spf.as_secs_f64().max(0.0001)),
                 "fps_captured": round2(self.frames_captured as f64 / secs),
                 "fps_sent": round2(self.frames_sent as f64 / secs),
@@ -211,6 +217,13 @@ impl VideoPerf {
                     "loop": self.iteration.take(),
                     "compare": stage_json(scrap::perf::take(scrap::perf::Stage::Compare)),
                     "copy": stage_json(scrap::perf::take(scrap::perf::Stage::Copy)),
+                },
+                "input": {
+                    "queue": stage_json(scrap::perf::take(scrap::perf::Stage::InputQueue)),
+                    "post": stage_json(scrap::perf::take(scrap::perf::Stage::InputPost)),
+                    "to_capture": stage_json(scrap::perf::take(scrap::perf::Stage::InputToCapture)),
+                    "to_send": stage_json(scrap::perf::take(scrap::perf::Stage::InputToSend)),
+                    "coalesced": scrap::perf::take_coalesced(),
                 },
                 "qos": qos,
             })

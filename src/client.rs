@@ -4018,6 +4018,7 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut client_perf = ClientPerf::new(display);
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4059,13 +4060,24 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            let decode_result =
+                                handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
+                            let decode_elapsed = start.elapsed();
+                            match decode_result {
                                 Ok(true) => {
+                                    let render_begin = std::time::Instant::now();
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
                                         handler.texture.texture,
                                         pixelbuffer,
+                                    );
+                                    client_perf.on_frame(
+                                        decode_elapsed,
+                                        render_begin.elapsed(),
+                                        video_queue.read().unwrap().len(),
+                                        pixelbuffer,
+                                        *fps.read().unwrap(),
                                     );
 
                                     // chroma
@@ -4177,6 +4189,95 @@ pub fn start_audio_thread() -> MediaSender {
 }
 
 #[inline]
+/// Client side counterpart of the server `[perf]` log: where a received frame spends
+/// its time before it is shown. Enabled by `perf_log` in `RustDesk_perf.toml`.
+struct ClientPerf {
+    display: usize,
+    enabled: bool,
+    interval: std::time::Duration,
+    window_start: std::time::Instant,
+    decode: Vec<f64>,
+    render: Vec<f64>,
+    queue: Vec<f64>,
+    ram_frames: usize,
+    decode_fps: Option<usize>,
+}
+
+impl ClientPerf {
+    fn new(display: usize) -> Self {
+        let tuning = scrap::perf::tuning();
+        Self {
+            display,
+            enabled: tuning.perf_log,
+            interval: std::time::Duration::from_millis(tuning.perf_interval_ms),
+            window_start: std::time::Instant::now(),
+            decode: Vec::new(),
+            render: Vec::new(),
+            queue: Vec::new(),
+            ram_frames: 0,
+            decode_fps: None,
+        }
+    }
+
+    fn stats(values: &mut Vec<f64>) -> hbb_common::serde_json::Value {
+        let mut values = std::mem::take(values);
+        if values.is_empty() {
+            return hbb_common::serde_json::json!({"n": 0});
+        }
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = values.len();
+        let round2 = |v: f64| (v * 100.).round() / 100.;
+        let p95 = values[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
+        hbb_common::serde_json::json!({
+            "n": n,
+            "avg": round2(values.iter().sum::<f64>() / n as f64),
+            "p95": round2(p95),
+            "max": round2(values[n - 1]),
+        })
+    }
+
+    fn on_frame(
+        &mut self,
+        decode: std::time::Duration,
+        render: std::time::Duration,
+        queue_len: usize,
+        pixelbuffer: bool,
+        decode_fps: Option<usize>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.decode.push(decode.as_secs_f64() * 1000.);
+        self.render.push(render.as_secs_f64() * 1000.);
+        self.queue.push(queue_len as f64);
+        if pixelbuffer {
+            self.ram_frames += 1;
+        }
+        self.decode_fps = decode_fps;
+        let window = self.window_start.elapsed();
+        if window < self.interval {
+            return;
+        }
+        let frames = self.decode.len();
+        log::info!(
+            "[perf-client] {}",
+            hbb_common::serde_json::json!({
+                "display": self.display,
+                "fps_shown": (frames as f64 / window.as_secs_f64().max(0.001) * 100.).round() / 100.,
+                "ram_frames": self.ram_frames,
+                "decode_fps": self.decode_fps,
+                "ms": {
+                    "decode": Self::stats(&mut self.decode),
+                    "render": Self::stats(&mut self.render),
+                },
+                "queue": Self::stats(&mut self.queue),
+            })
+        );
+        self.window_start = std::time::Instant::now();
+        self.ram_frames = 0;
+    }
+}
+
 fn fps_calculate(
     skip_beginning: &mut usize,
     fps: &Arc<RwLock<Option<usize>>>,
