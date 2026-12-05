@@ -298,6 +298,7 @@ impl PasteboardContext {
                 &NSString::from_str(""),
                 &NSString::from_str(RUSTDESK_FILE_URL_OWNER_TYPE),
             );
+            let _lock = super::lock_pasteboard();
             self.pasteboard.clearContents();
             if !self
                 .pasteboard
@@ -436,6 +437,7 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
     Ok(context)
 }
 
+/// The caller must hold [`super::lock_pasteboard`].
 pub fn has_rustdesk_file_url_owner() -> bool {
     autoreleasepool(|_| unsafe {
         let Some(pasteboard): Option<Id<NSPasteboard>> =
@@ -494,16 +496,23 @@ mod tests {
                 .unwrap();
         });
 
-        assert!(has_rustdesk_file_url_owner());
+        let owned = {
+            let _lock = super::super::lock_pasteboard();
+            has_rustdesk_file_url_owner()
+        };
+        assert!(owned);
         assert!(
             rx.try_recv().is_err(),
             "ownership check must not invoke lazy file-url provider"
         );
         assert_eq!(PasteboardContext::temp_files_count(), before_count);
 
-        let url = unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
-            .expect("external read should resolve lazy file URL")
-            .to_string();
+        let url = {
+            let _lock = super::super::lock_pasteboard();
+            unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
+        }
+        .expect("external read should resolve lazy file URL")
+        .to_string();
         let task_info = rx
             .try_recv()
             .expect("external read should notify provider channel")

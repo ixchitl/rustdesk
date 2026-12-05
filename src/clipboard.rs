@@ -33,7 +33,6 @@ const CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET: &'static str = "XML Spreadsheet";
 
 #[cfg(not(target_os = "android"))]
 lazy_static::lazy_static! {
-    static ref ARBOARD_MTX: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     // For updating in server and getting content in cm.
     // Clipboard on Linux is "server--clients" mode.
     // The clipboard content is owned by the server and passed to the clients when requested.
@@ -41,10 +40,29 @@ lazy_static::lazy_static! {
     static ref CLIPBOARD_CTX: Arc<Mutex<Option<ClipboardContext>>> = Arc::new(Mutex::new(None));
 }
 
+// On macOS with file copy-paste, `arboard_lock` uses the shared pasteboard lock instead.
+#[cfg(not(any(
+    target_os = "android",
+    all(target_os = "macos", feature = "unix-file-copy-paste")
+)))]
+lazy_static::lazy_static! {
+    static ref ARBOARD_MTX: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+}
+
 #[cfg(not(target_os = "android"))]
 const CLIPBOARD_GET_MAX_RETRY: usize = 3;
 #[cfg(not(target_os = "android"))]
 const CLIPBOARD_GET_RETRY_INTERVAL_DUR: Duration = Duration::from_millis(33);
+
+/// Serializes clipboard access in this process. On macOS it is the same lock the
+/// file-copy-paste pasteboard context takes, because NSPasteboard is not thread-safe.
+#[cfg(not(target_os = "android"))]
+fn arboard_lock() -> std::sync::MutexGuard<'static, ()> {
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    return clipboard::platform::unix::macos::lock_pasteboard();
+    #[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+    ARBOARD_MTX.lock().unwrap()
+}
 
 #[cfg(not(target_os = "android"))]
 fn valid_rgba_dimensions(width: i32, height: i32, data_len: usize) -> Option<(usize, usize)> {
@@ -408,6 +426,7 @@ impl ClipboardContext {
         side: ClipboardSide,
         force: bool,
     ) -> ResultType<Vec<ClipboardData>> {
+        let _lock = arboard_lock();
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
         {
             if formats.iter().any(|f| matches!(f, ClipboardFormat::FileUrl))
@@ -416,7 +435,6 @@ impl ClipboardContext {
                 return Ok(vec![]);
             }
         }
-        let _lock = ARBOARD_MTX.lock().unwrap();
         let data = self.get_formats(formats)?;
         if data.is_empty() {
             return Ok(data);
@@ -462,14 +480,14 @@ impl ClipboardContext {
     }
 
     fn set(&mut self, data: &[ClipboardData]) -> ResultType<()> {
-        let _lock = ARBOARD_MTX.lock().unwrap();
+        let _lock = arboard_lock();
         self.inner.set_formats(data)?;
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     fn set_with_owner_marker_for_linux(&mut self, data: &[ClipboardData]) -> ResultType<()> {
-        let _lock = ARBOARD_MTX.lock().unwrap();
+        let _lock = arboard_lock();
         self.inner
             .set()
             .clipboard(LinuxClipboardKind::Clipboard)
@@ -519,7 +537,7 @@ impl ClipboardContext {
 
     #[cfg(feature = "unix-file-copy-paste")]
     fn try_empty_clipboard_files(&mut self, side: ClipboardSide) {
-        let _lock = ARBOARD_MTX.lock().unwrap();
+        let _lock = arboard_lock();
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
         {
             if clipboard::platform::unix::macos::has_rustdesk_file_url_owner() {
