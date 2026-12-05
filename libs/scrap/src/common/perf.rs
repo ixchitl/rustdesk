@@ -178,7 +178,7 @@ impl Default for Tuning {
             coalesce_mouse: true,
             key_spacing: true,
             lan_fps: true,
-            vt_wait: VtWait::Auto,
+            vt_wait: VtWait::Off,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -296,7 +296,7 @@ mod tests {
         assert!(!tuning.event_wait);
         assert!(tuning.smart_repeat);
         assert_eq!(tuning.perf_interval_ms, 1000);
-        assert_eq!(tuning.vt_wait, VtWait::Auto);
+        assert_eq!(tuning.vt_wait, VtWait::Off);
         assert_eq!(Tuning::parse("vt_wait = on").vt_wait, VtWait::On);
         assert_eq!(Tuning::parse("vt_wait=off").vt_wait, VtWait::Off);
         assert_eq!(Tuning::parse("vt_wait=auto").vt_wait, VtWait::Auto);

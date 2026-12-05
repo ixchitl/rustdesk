@@ -3876,7 +3876,7 @@ checksum = "9a3a5bfb195931eeb336b2a7b4d761daec841b97f947d34394601737a7bba5e4"
 [[package]]
 name = "hwcodec"
 version = "0.8.0"
-source = "git+https://github.com/ixchitl/hwcodec?rev=6d1bb401091993c153dad4a210544034dbb3152a#6d1bb401091993c153dad4a210544034dbb3152a"
+source = "git+https://github.com/ixchitl/hwcodec?rev=e9d404125e65976c5ba764eec960618115d628bd#e9d404125e65976c5ba764eec960618115d628bd"
 dependencies = [
  "bindgen 0.59.2",
  "cc",
