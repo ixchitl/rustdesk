@@ -56,6 +56,10 @@ impl Frame {
         self.inner
     }
 
+    pub fn surface(&self) -> IOSurfaceRef {
+        self.surface
+    }
+
     pub fn stride(&self) -> usize {
         self.bgra_stride
     }

@@ -89,4 +89,18 @@ impl Display {
     pub fn bounds(self) -> CGRect {
         unsafe { CGDisplayBounds(self.0) }
     }
+
+    /// Full backing-store size in pixels (ignores max_height), even dimensions.
+    pub fn backing_size(self) -> (usize, usize) {
+        let (w, h) = unsafe { (CGDisplayPixelsWide(self.0), CGDisplayPixelsHigh(self.0)) };
+        let s = unsafe { BackingScaleFactor(self.0) as f64 };
+        if s > 1. {
+            (
+                ((w as f64) * s).round() as usize & !1,
+                ((h as f64) * s).round() as usize & !1,
+            )
+        } else {
+            (w, h)
+        }
+    }
 }

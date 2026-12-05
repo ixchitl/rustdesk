@@ -21,9 +21,11 @@ pub enum Stage {
     InputToCapture = 4,
     /// Injected input until that frame has been encoded and handed to the connections.
     InputToSend = 5,
+    /// GPU downscale of a captured frame (macOS hq_scale).
+    Scale = 6,
 }
 
-const STAGE_COUNT: usize = 6;
+const STAGE_COUNT: usize = 7;
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -166,6 +168,9 @@ pub struct Tuning {
     pub vt_low_latency: bool,
     /// Upper bound of the captured height in pixels when retina is on, 0 = backing size.
     pub max_height: u32,
+    /// With max_height below the backing size: capture at backing size and downscale on the
+    /// GPU with Lanczos (sharper text) instead of letting CGDisplayStream scale.
+    pub hq_scale: bool,
     pub perf_log: bool,
     pub perf_interval_ms: u64,
 }
@@ -186,6 +191,7 @@ impl Default for Tuning {
             vt_wait: VtWait::Auto,
             vt_low_latency: true,
             max_height: 0,
+            hq_scale: true,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -225,6 +231,7 @@ impl Tuning {
                 }
                 "perf_log" => tuning.perf_log = flag,
                 "vt_low_latency" => tuning.vt_low_latency = flag,
+                "hq_scale" => tuning.hq_scale = flag,
                 "max_height" => {
                     if let Ok(height) = value.parse::<u32>() {
                         tuning.max_height = height;
@@ -324,6 +331,8 @@ mod tests {
         assert_eq!(tuning.max_height, 0);
         assert_eq!(Tuning::parse("max_height = 1440").max_height, 1440);
         assert_eq!(Tuning::parse("max_height = abc").max_height, 0);
+        assert!(tuning.hq_scale);
+        assert!(!Tuning::parse("hq_scale = off").hq_scale);
         assert_eq!(Tuning::parse(""), Tuning::default());
     }
 }

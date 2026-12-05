@@ -103,6 +103,7 @@ impl VideoPerf {
         }
         scrap::perf::take(scrap::perf::Stage::Compare);
         scrap::perf::take(scrap::perf::Stage::Copy);
+        scrap::perf::take(scrap::perf::Stage::Scale);
         scrap::perf::take(scrap::perf::Stage::InputQueue);
         scrap::perf::take(scrap::perf::Stage::InputPost);
         scrap::perf::take(scrap::perf::Stage::InputToCapture);
@@ -217,6 +218,7 @@ impl VideoPerf {
                     "loop": self.iteration.take(),
                     "compare": stage_json(scrap::perf::take(scrap::perf::Stage::Compare)),
                     "copy": stage_json(scrap::perf::take(scrap::perf::Stage::Copy)),
+                    "scale": stage_json(scrap::perf::take(scrap::perf::Stage::Scale)),
                 },
                 "input": {
                     "queue": stage_json(scrap::perf::take(scrap::perf::Stage::InputQueue)),

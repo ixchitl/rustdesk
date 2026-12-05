@@ -54,6 +54,9 @@ pub struct Capturer {
     inner: Backend,
     frame: FrameSlot,
     nv12: bool,
+    scaler: Option<quartz::HqScaler>,
+    width: usize,
+    height: usize,
     saved_raw_data: Vec<u8>, // for faster compare and copy
     excluded_window_ids_generation: u64,
     compare: bool,
@@ -72,6 +75,7 @@ impl Capturer {
         };
 
         let (excluded_window_ids, excluded_window_ids_generation) = quartz::excluded_window_ids();
+        let mut scaler = None;
         let inner = if uses_sck(tuning.sck) {
             let f = frame.clone();
             match quartz::SckCapturer::new(
@@ -107,12 +111,29 @@ impl Capturer {
                 }
             }
         } else {
+            let (out_w, out_h) = (display.width(), display.height());
+            let (backing_w, backing_h) = display.0.backing_size();
+            if want_nv12 && tuning.hq_scale && backing_h > out_h {
+                scaler = quartz::HqScaler::new(out_w, out_h);
+                if scaler.is_some() {
+                    hbb_common::log::info!(
+                        "hq_scale: capture {backing_w}x{backing_h}, Lanczos to {out_w}x{out_h}"
+                    );
+                } else {
+                    hbb_common::log::warn!("hq_scale: Metal scaler unavailable, using stream scaling");
+                }
+            }
+            let (capture_w, capture_h) = if scaler.is_some() {
+                (backing_w, backing_h)
+            } else {
+                (out_w, out_h)
+            };
             let f = frame.clone();
             Backend::DisplayStream(
                 quartz::Capturer::new(
                     display.0,
-                    display.width(),
-                    display.height(),
+                    capture_w,
+                    capture_h,
                     pixel_format,
                     Default::default(),
                     move |inner| store_frame(&f, inner),
@@ -127,10 +148,18 @@ impl Capturer {
         });
         let nv12 = want_nv12;
         perf::set_pixfmt(if nv12 { "nv12" } else { "bgra" });
+        let (width, height) = if scaler.is_some() {
+            (display.width(), display.height())
+        } else {
+            (inner.width(), inner.height())
+        };
         Ok(Capturer {
             inner,
             frame,
             nv12,
+            scaler,
+            width,
+            height,
             saved_raw_data: Vec::new(),
             excluded_window_ids_generation,
             compare: tuning.compare,
@@ -139,11 +168,11 @@ impl Capturer {
     }
 
     pub fn width(&self) -> usize {
-        self.inner.width()
+        self.width
     }
 
     pub fn height(&self) -> usize {
-        self.inner.height()
+        self.height
     }
 }
 
@@ -172,6 +201,19 @@ impl crate::TraitCapturer for Capturer {
 
                 match frame {
                     Some(mut frame) => {
+                        if let Some(scaler) = self.scaler.as_mut() {
+                            let start = Instant::now();
+                            let Some(surface) = scaler.scale(frame.surface()) else {
+                                hbb_common::throttled_log!(
+                                    std::time::Duration::from_secs(5),
+                                    warn,
+                                    "hq_scale: GPU downscale failed or no free buffer"
+                                );
+                                return Err(io::ErrorKind::WouldBlock.into());
+                            };
+                            frame = unsafe { quartz::Frame::new(surface) };
+                            perf::record(perf::Stage::Scale, start.elapsed());
+                        }
                         frame.lock();
                         if self.compare {
                             let start = Instant::now();
