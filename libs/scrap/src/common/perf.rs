@@ -131,6 +131,7 @@ pub enum VtWait {
     /// Fully pipelined: the packet is collected on a later encode call.
     Off,
     /// Always wait. Serializes encoding and caps 4K HEVC at about 47 fps.
+    /// hwcodec stops waiting when packets are not emitted per frame.
     On,
     /// Wait only for frames that follow an idle gap (typing, small edits), so a lone
     /// change is sent as soon as it is encoded, while busy screens stay pipelined.
@@ -178,7 +179,7 @@ impl Default for Tuning {
             coalesce_mouse: true,
             key_spacing: true,
             lan_fps: true,
-            vt_wait: VtWait::Off,
+            vt_wait: VtWait::Auto,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -298,7 +299,7 @@ mod tests {
         assert!(Tuning::parse("capture = sck").sck);
         assert!(Tuning::parse("smart_repeat = on").smart_repeat);
         assert_eq!(tuning.perf_interval_ms, 1000);
-        assert_eq!(tuning.vt_wait, VtWait::Off);
+        assert_eq!(tuning.vt_wait, VtWait::Auto);
         assert_eq!(Tuning::parse("vt_wait = on").vt_wait, VtWait::On);
         assert_eq!(Tuning::parse("vt_wait=off").vt_wait, VtWait::Off);
         assert_eq!(Tuning::parse("vt_wait=auto").vt_wait, VtWait::Auto);

@@ -1,0 +1,62 @@
+From: rustdesk mac-perf
+Subject: [PATCH] avcodec/videotoolboxenc: low-latency rate control for HEVC on Apple silicon
+
+Backport of the FFmpeg 8 behaviour, with a retry without it when the
+session cannot be created.
+---
+diff --git a/libavcodec/videotoolboxenc.c b/libavcodec/videotoolboxenc.c
+index c349f0d..ffb6746 100644
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -1620,6 +1620,7 @@ static int vtenc_configure_encoder(AVCodecContext *avctx)
+     CFStringRef            profile_level = NULL;
+     CFNumberRef            gamma_level = NULL;
+     int                    status;
++    bool                   hevc_low_latency = false;
+ 
+     codec_type = get_cm_codec_type(avctx, vtctx->profile, vtctx->alpha_quality);
+     if (!codec_type) {
+@@ -1693,6 +1694,17 @@ static int vtenc_configure_encoder(AVCodecContext *avctx)
+                              compat_keys.kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                              kCFBooleanTrue);
+     }
++    // Apple silicon also supports it for HEVC. Without it the encoder holds the
++    // newest frame until the next one is submitted.
++    hevc_low_latency = !TARGET_OS_IPHONE && TARGET_CPU_ARM64 &&
++                       (avctx->flags & AV_CODEC_FLAG_LOW_DELAY) &&
++                       avctx->codec_id == AV_CODEC_ID_HEVC && avctx->bit_rate > 0 &&
++                       compat_keys.kVTVideoEncoderSpecification_EnableLowLatencyRateControl;
++    if (hevc_low_latency) {
++        CFDictionarySetValue(enc_info,
++                             compat_keys.kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
++                             kCFBooleanTrue);
++    }
+ 
+     if (avctx->pix_fmt != AV_PIX_FMT_VIDEOTOOLBOX) {
+         status = create_cv_pixel_buffer_info(avctx, &pixel_buffer_info);
+@@ -1727,6 +1739,25 @@ static int vtenc_configure_encoder(AVCodecContext *avctx)
+                                   pixel_buffer_info,
+                                   vtctx->constant_bit_rate,
+                                   &vtctx->session);
++    if (status && hevc_low_latency) {
++        av_log(avctx, AV_LOG_WARNING,
++               "HEVC low-latency rate control is not available, retrying without it\n");
++        if (vtctx->session) {
++            VTCompressionSessionInvalidate(vtctx->session);
++            CFRelease(vtctx->session);
++            vtctx->session = NULL;
++        }
++        CFDictionaryRemoveValue(enc_info,
++                                compat_keys.kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
++        status = vtenc_create_encoder(avctx,
++                                      codec_type,
++                                      profile_level,
++                                      gamma_level,
++                                      enc_info,
++                                      pixel_buffer_info,
++                                      vtctx->constant_bit_rate,
++                                      &vtctx->session);
++    }
+ 
+ init_cleanup:
+     if (gamma_level)
