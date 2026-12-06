@@ -13,7 +13,10 @@ static NV12_BROKEN: AtomicBool = AtomicBool::new(false);
 // Set when the GPU downscale keeps failing, so the capturer is recreated with stream scaling
 // instead of sending no frames at all.
 static HQ_SCALE_BROKEN: AtomicBool = AtomicBool::new(false);
-const HQ_SCALE_MAX_FAILURES: u32 = 30;
+const HQ_SCALE_MAX_FAILURES: u32 = 120;
+// The stream delivers at the display refresh rate (240 Hz here); downscaling every one of those
+// frames would keep the GPU busy for nothing, so the scaled stream is capped at 120 fps.
+const HQ_SCALE_FRAME_TIME: f64 = 1.0 / 120.0;
 
 fn store_frame(slot: &FrameSlot, frame: quartz::Frame) {
     let (lock, cvar) = &**slot;
@@ -58,8 +61,8 @@ pub struct Capturer {
     inner: Backend,
     frame: FrameSlot,
     nv12: bool,
-    scaler: Option<quartz::HqScaler>,
-    scale_failures: u32,
+    /// Set by the capture callback once the GPU downscale has failed too often.
+    scale_failed: Arc<AtomicBool>,
     width: usize,
     height: usize,
     saved_raw_data: Vec<u8>, // for faster compare and copy
@@ -81,6 +84,8 @@ impl Capturer {
 
         let (excluded_window_ids, excluded_window_ids_generation) = quartz::excluded_window_ids();
         let mut scaler = None;
+        let mut scaled = false;
+        let scale_failed = Arc::new(AtomicBool::new(false));
         let inner = if uses_sck(tuning.sck) {
             let f = frame.clone();
             match quartz::SckCapturer::new(
@@ -138,14 +143,61 @@ impl Capturer {
                 (out_w, out_h)
             };
             let f = frame.clone();
+            let mut config = quartz::Config::default();
+            let handler: Box<dyn Fn(quartz::Frame)> = match scaler.take() {
+                // Downscale on the stream's dispatch queue as soon as a frame arrives, so it
+                // overlaps with the encoder working on the previous frame.
+                Some(gpu) => {
+                    config.throttle = HQ_SCALE_FRAME_TIME;
+                    scaled = true;
+                    let failed = scale_failed.clone();
+                    let failures = std::cell::Cell::new(0u32);
+                    let gpu = std::cell::RefCell::new(gpu);
+                    Box::new(move |raw: quartz::Frame| {
+                        if failed.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let start = Instant::now();
+                        match gpu.borrow_mut().scale(raw.surface()) {
+                            Ok(surface) => {
+                                failures.set(0);
+                                let scaled_frame = unsafe { quartz::Frame::new(surface) };
+                                drop(raw);
+                                perf::record(perf::Stage::Scale, start.elapsed());
+                                store_frame(&f, scaled_frame);
+                            }
+                            Err(reason) => {
+                                failures.set(failures.get() + 1);
+                                if failures.get() >= HQ_SCALE_MAX_FAILURES {
+                                    HQ_SCALE_BROKEN.store(true, Ordering::Relaxed);
+                                    failed.store(true, Ordering::Relaxed);
+                                    hbb_common::log::warn!(
+                                        "hq_scale: {reason}, {} times in a row; recreate capturer with stream scaling",
+                                        failures.get()
+                                    );
+                                    let (_, cvar) = &*f;
+                                    cvar.notify_one();
+                                } else {
+                                    hbb_common::throttled_log!(
+                                        std::time::Duration::from_secs(5),
+                                        warn,
+                                        "hq_scale: {reason}"
+                                    );
+                                }
+                            }
+                        }
+                    })
+                }
+                None => Box::new(move |raw: quartz::Frame| store_frame(&f, raw)),
+            };
             Backend::DisplayStream(
                 quartz::Capturer::new(
                     display.0,
                     capture_w,
                     capture_h,
                     pixel_format,
-                    Default::default(),
-                    move |inner| store_frame(&f, inner),
+                    config,
+                    move |inner| handler(inner),
                 )
                 .map_err(|_| io::Error::from(io::ErrorKind::Other))?,
             )
@@ -157,7 +209,7 @@ impl Capturer {
         });
         let nv12 = want_nv12;
         perf::set_pixfmt(if nv12 { "nv12" } else { "bgra" });
-        let (width, height) = if scaler.is_some() {
+        let (width, height) = if scaled {
             (display.width(), display.height())
         } else {
             (inner.width(), inner.height())
@@ -166,8 +218,7 @@ impl Capturer {
             inner,
             frame,
             nv12,
-            scaler,
-            scale_failures: 0,
+            scale_failed,
             width,
             height,
             saved_raw_data: Vec::new(),
@@ -188,6 +239,9 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
+        if self.scale_failed.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Other, "hq_scale failed"));
+        }
         if let Backend::ScreenCaptureKit(capturer) = &self.inner {
             if let Some(error) = capturer.stream_error() {
                 return Err(io::Error::new(io::ErrorKind::Other, error));
@@ -211,35 +265,6 @@ impl crate::TraitCapturer for Capturer {
 
                 match frame {
                     Some(mut frame) => {
-                        if let Some(scaler) = self.scaler.as_mut() {
-                            let start = Instant::now();
-                            let surface = match scaler.scale(frame.surface()) {
-                                Ok(surface) => surface,
-                                Err(reason) => {
-                                    self.scale_failures += 1;
-                                    if self.scale_failures >= HQ_SCALE_MAX_FAILURES {
-                                        HQ_SCALE_BROKEN.store(true, Ordering::Relaxed);
-                                        hbb_common::log::warn!(
-                                            "hq_scale: {reason}, {} times in a row; recreate capturer with stream scaling",
-                                            self.scale_failures
-                                        );
-                                        return Err(io::Error::new(
-                                            io::ErrorKind::Other,
-                                            "hq_scale failed",
-                                        ));
-                                    }
-                                    hbb_common::throttled_log!(
-                                        std::time::Duration::from_secs(5),
-                                        warn,
-                                        "hq_scale: {reason}"
-                                    );
-                                    return Err(io::ErrorKind::WouldBlock.into());
-                                }
-                            };
-                            self.scale_failures = 0;
-                            frame = unsafe { quartz::Frame::new(surface) };
-                            perf::record(perf::Stage::Scale, start.elapsed());
-                        }
                         frame.lock();
                         if self.compare {
                             let start = Instant::now();

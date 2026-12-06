@@ -25,7 +25,7 @@ const MTL_TEXTURE_USAGE_SHADER_READ: usize = 1;
 const MTL_TEXTURE_USAGE_SHADER_WRITE: usize = 2;
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 const MPS_IMAGE_EDGE_MODE_CLAMP: usize = 1;
-const BUFFERS: usize = 3;
+const BUFFERS: usize = 4;
 
 #[link(name = "Metal", kind = "framework")]
 #[link(name = "MetalPerformanceShaders", kind = "framework")]
