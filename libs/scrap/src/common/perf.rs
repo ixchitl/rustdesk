@@ -171,6 +171,10 @@ pub struct Tuning {
     /// With max_height below the backing size: capture at backing size and downscale on the
     /// GPU with Lanczos (sharper text) instead of letting CGDisplayStream scale.
     pub hq_scale: bool,
+    /// hq_scale engine: VTPixelTransferSession (`vt`, default) or MPS Lanczos (`mps`).
+    pub hq_scale_vt: bool,
+    /// Cap on the hq_scale capture stream in frames per second, 0 = display refresh rate.
+    pub hq_fps: u32,
     pub perf_log: bool,
     pub perf_interval_ms: u64,
 }
@@ -192,6 +196,8 @@ impl Default for Tuning {
             vt_low_latency: true,
             max_height: 0,
             hq_scale: true,
+            hq_scale_vt: true,
+            hq_fps: 0,
             perf_log: true,
             perf_interval_ms: 2000,
         }
@@ -232,6 +238,12 @@ impl Tuning {
                 "perf_log" => tuning.perf_log = flag,
                 "vt_low_latency" => tuning.vt_low_latency = flag,
                 "hq_scale" => tuning.hq_scale = flag,
+                "hq_scale_impl" => tuning.hq_scale_vt = value != "mps",
+                "hq_fps" => {
+                    if let Ok(fps) = value.parse::<u32>() {
+                        tuning.hq_fps = fps;
+                    }
+                }
                 "max_height" => {
                     if let Ok(height) = value.parse::<u32>() {
                         tuning.max_height = height;
@@ -333,6 +345,11 @@ mod tests {
         assert_eq!(Tuning::parse("max_height = abc").max_height, 0);
         assert!(tuning.hq_scale);
         assert!(!Tuning::parse("hq_scale = off").hq_scale);
+        assert!(tuning.hq_scale_vt);
+        assert!(!Tuning::parse("hq_scale_impl = mps").hq_scale_vt);
+        assert!(Tuning::parse("hq_scale_impl = vt").hq_scale_vt);
+        assert_eq!(tuning.hq_fps, 0);
+        assert_eq!(Tuning::parse("hq_fps = 120").hq_fps, 120);
         assert_eq!(Tuning::parse(""), Tuning::default());
     }
 }

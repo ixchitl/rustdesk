@@ -3,7 +3,7 @@ pub use self::config::Config;
 pub use self::display::Display;
 pub use self::ffi::{CGError, PixelFormat};
 pub use self::frame::Frame;
-pub use self::hq_scale::HqScaler;
+pub use self::hq_scale::{HqScaleImpl, HqScaler};
 pub use self::sck::Capturer as SckCapturer;
 
 mod capturer;

@@ -14,9 +14,6 @@ static NV12_BROKEN: AtomicBool = AtomicBool::new(false);
 // instead of sending no frames at all.
 static HQ_SCALE_BROKEN: AtomicBool = AtomicBool::new(false);
 const HQ_SCALE_MAX_FAILURES: u32 = 120;
-// The stream delivers at the display refresh rate (240 Hz here); downscaling every one of those
-// frames would keep the GPU busy for nothing, so the scaled stream is capped at 120 fps.
-const HQ_SCALE_FRAME_TIME: f64 = 1.0 / 120.0;
 
 fn store_frame(slot: &FrameSlot, frame: quartz::Frame) {
     let (lock, cvar) = &**slot;
@@ -128,13 +125,23 @@ impl Capturer {
                 && !HQ_SCALE_BROKEN.load(Ordering::Relaxed)
                 && backing_h > out_h
             {
-                scaler = quartz::HqScaler::new(out_w, out_h);
+                let kind = if tuning.hq_scale_vt {
+                    quartz::HqScaleImpl::VideoToolbox
+                } else {
+                    quartz::HqScaleImpl::Lanczos
+                };
+                scaler = quartz::HqScaler::new(out_w, out_h, kind);
                 if scaler.is_some() {
                     hbb_common::log::info!(
-                        "hq_scale: capture {backing_w}x{backing_h}, Lanczos to {out_w}x{out_h}"
+                        "hq_scale: capture {backing_w}x{backing_h}, {} to {out_w}x{out_h}, max {} fps",
+                        kind.name(),
+                        tuning.hq_fps
                     );
                 } else {
-                    hbb_common::log::warn!("hq_scale: Metal scaler unavailable, using stream scaling");
+                    hbb_common::log::warn!(
+                        "hq_scale: {} scaler unavailable, using stream scaling",
+                        kind.name()
+                    );
                 }
             }
             let (capture_w, capture_h) = if scaler.is_some() {
@@ -148,7 +155,9 @@ impl Capturer {
                 // Downscale on the stream's dispatch queue as soon as a frame arrives, so it
                 // overlaps with the encoder working on the previous frame.
                 Some(gpu) => {
-                    config.throttle = HQ_SCALE_FRAME_TIME;
+                    if tuning.hq_fps > 0 {
+                        config.throttle = 1.0 / tuning.hq_fps as f64;
+                    }
                     scaled = true;
                     let failed = scale_failed.clone();
                     let failures = std::cell::Cell::new(0u32);
