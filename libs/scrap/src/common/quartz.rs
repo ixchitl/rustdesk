@@ -10,6 +10,10 @@ type FrameSlot = Arc<(Mutex<Option<quartz::Frame>>, Condvar)>;
 // Set when a ScreenCaptureKit surface turns out not to be bi-planar, so the
 // capturer is recreated with BGRA instead of failing repeatedly.
 static NV12_BROKEN: AtomicBool = AtomicBool::new(false);
+// Set when the GPU downscale keeps failing, so the capturer is recreated with stream scaling
+// instead of sending no frames at all.
+static HQ_SCALE_BROKEN: AtomicBool = AtomicBool::new(false);
+const HQ_SCALE_MAX_FAILURES: u32 = 30;
 
 fn store_frame(slot: &FrameSlot, frame: quartz::Frame) {
     let (lock, cvar) = &**slot;
@@ -55,6 +59,7 @@ pub struct Capturer {
     frame: FrameSlot,
     nv12: bool,
     scaler: Option<quartz::HqScaler>,
+    scale_failures: u32,
     width: usize,
     height: usize,
     saved_raw_data: Vec<u8>, // for faster compare and copy
@@ -113,7 +118,11 @@ impl Capturer {
         } else {
             let (out_w, out_h) = (display.width(), display.height());
             let (backing_w, backing_h) = display.0.backing_size();
-            if want_nv12 && tuning.hq_scale && backing_h > out_h {
+            if want_nv12
+                && tuning.hq_scale
+                && !HQ_SCALE_BROKEN.load(Ordering::Relaxed)
+                && backing_h > out_h
+            {
                 scaler = quartz::HqScaler::new(out_w, out_h);
                 if scaler.is_some() {
                     hbb_common::log::info!(
@@ -158,6 +167,7 @@ impl Capturer {
             frame,
             nv12,
             scaler,
+            scale_failures: 0,
             width,
             height,
             saved_raw_data: Vec::new(),
@@ -203,14 +213,30 @@ impl crate::TraitCapturer for Capturer {
                     Some(mut frame) => {
                         if let Some(scaler) = self.scaler.as_mut() {
                             let start = Instant::now();
-                            let Some(surface) = scaler.scale(frame.surface()) else {
-                                hbb_common::throttled_log!(
-                                    std::time::Duration::from_secs(5),
-                                    warn,
-                                    "hq_scale: GPU downscale failed or no free buffer"
-                                );
-                                return Err(io::ErrorKind::WouldBlock.into());
+                            let surface = match scaler.scale(frame.surface()) {
+                                Ok(surface) => surface,
+                                Err(reason) => {
+                                    self.scale_failures += 1;
+                                    if self.scale_failures >= HQ_SCALE_MAX_FAILURES {
+                                        HQ_SCALE_BROKEN.store(true, Ordering::Relaxed);
+                                        hbb_common::log::warn!(
+                                            "hq_scale: {reason}, {} times in a row; recreate capturer with stream scaling",
+                                            self.scale_failures
+                                        );
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::Other,
+                                            "hq_scale failed",
+                                        ));
+                                    }
+                                    hbb_common::throttled_log!(
+                                        std::time::Duration::from_secs(5),
+                                        warn,
+                                        "hq_scale: {reason}"
+                                    );
+                                    return Err(io::ErrorKind::WouldBlock.into());
+                                }
                             };
+                            self.scale_failures = 0;
                             frame = unsafe { quartz::Frame::new(surface) };
                             perf::record(perf::Stage::Scale, start.elapsed());
                         }

@@ -45,7 +45,7 @@ extern "C" {
     static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
     fn IOSurfaceGetWidthOfPlane(buffer: IOSurfaceRef, plane: usize) -> usize;
     fn IOSurfaceGetHeightOfPlane(buffer: IOSurfaceRef, plane: usize) -> usize;
-    fn IOSurfaceIsInUse(buffer: IOSurfaceRef) -> u8;
+    fn IOSurfaceGetUseCount(buffer: IOSurfaceRef) -> i32;
 }
 
 pub struct HqScaler {
@@ -143,24 +143,26 @@ impl HqScaler {
 
     /// Resamples a bi-planar 4:2:0 surface into the next free output surface. The returned
     /// surface is owned by the scaler; wrap it in a `Frame` (which retains it) before use.
-    pub fn scale(&mut self, source: IOSurfaceRef) -> Option<IOSurfaceRef> {
+    pub fn scale(&mut self, source: IOSurfaceRef) -> Result<IOSurfaceRef, &'static str> {
         unsafe {
             if IOSurfaceGetPlaneCount(source) < 2 {
-                return None;
+                return Err("source is not bi-planar");
             }
+            // The owning CVPixelBuffer itself holds one use count; anything above that is a
+            // Frame or the encoder still reading the surface.
             let target = (0..BUFFERS)
                 .map(|i| (self.next + i) % BUFFERS)
                 .map(|i| (i, CVPixelBufferGetIOSurface(self.buffers[i])))
-                .find(|(_, surface)| IOSurfaceIsInUse(*surface) == 0);
-            let (index, target) = target?;
+                .find(|(_, surface)| IOSurfaceGetUseCount(*surface) <= 1);
+            let (index, target) = target.ok_or("no free output buffer")?;
             self.next = (index + 1) % BUFFERS;
             objc::rc::autoreleasepool(|| {
                 let command_buffer: Id = msg_send![self.queue, commandBuffer];
                 if command_buffer.is_null() {
-                    return None;
+                    return Err("no command buffer");
                 }
                 let mut textures = Vec::with_capacity(4);
-                let mut ok = true;
+                let mut result = Ok(target);
                 for plane in 0..2 {
                     let src = self.plane_texture(source, plane, MTL_TEXTURE_USAGE_SHADER_READ);
                     let dst = self.plane_texture(
@@ -171,7 +173,7 @@ impl HqScaler {
                     textures.push(src);
                     textures.push(dst);
                     if src.is_null() || dst.is_null() {
-                        ok = false;
+                        result = Err("texture from IOSurface failed");
                         break;
                     }
                     let _: () = msg_send![self.kernel,
@@ -179,16 +181,18 @@ impl HqScaler {
                         sourceTexture: src
                         destinationTexture: dst];
                 }
-                if ok {
+                if result.is_ok() {
                     let _: () = msg_send![command_buffer, commit];
                     let _: () = msg_send![command_buffer, waitUntilCompleted];
                     let status: usize = msg_send![command_buffer, status];
-                    ok = status == MTL_COMMAND_BUFFER_STATUS_COMPLETED;
+                    if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+                        result = Err("GPU command buffer did not complete");
+                    }
                 }
                 for texture in textures.into_iter().filter(|t| !t.is_null()) {
                     let _: () = msg_send![texture, release];
                 }
-                ok.then_some(target)
+                result
             })
         }
     }
